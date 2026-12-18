@@ -142,11 +142,50 @@ def _base_ydl_opts() -> dict:
         "geo_bypass": True,
         "socket_timeout": 20,
         "retries": 3,
+        "http_headers": {
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) "
+                "Chrome/134.0.0.0 Safari/537.36"
+            ),
+            "Accept-Language": "en-US,en;q=0.9",
+        },
     }
     cookies = get_cookies_path()
     if cookies:
         opts["cookiefile"] = cookies
     return opts
+
+
+# Ordered list of extractor_args fallback strategies for datacenter IPs (e.g. Render)
+_CLIENT_STRATEGIES: List[Optional[dict]] = [
+    None,  # Default yt-dlp auto selection (works best with Deno / local IPs)
+    {"youtube": {"player_client": ["tv", "mweb", "web_safari"]}},
+    {"youtube": {"player_client": ["ios", "android"]}},
+]
+
+
+def _extract_info_with_fallback(url: str, base_opts: dict, download: bool = False) -> tuple:
+    """Try multiple YouTube player clients before giving up. Returns (info, used_opts)."""
+    last_exc = None
+    for strat in _CLIENT_STRATEGIES:
+        opts = dict(base_opts)
+        if strat is not None:
+            opts["extractor_args"] = strat
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(url, download=download)
+                return info, opts
+        except Exception as exc:
+            last_exc = exc
+            msg = str(exc).lower()
+            # Don't waste time retrying on permanent errors
+            if any(k in msg for k in ("private video", "video unavailable", "has been removed", "copyright", "is live")):
+                raise
+            continue
+    if last_exc:
+        raise last_exc
+    raise RuntimeError("Failed to extract video information.")
 
 
 def fetch_metadata(url: str) -> dict:
@@ -155,8 +194,7 @@ def fetch_metadata(url: str) -> dict:
     if is_playlist_url(clean_url):
         opts["extract_flat"] = "in_playlist"
         opts["playlistend"] = MAX_PLAYLIST_ITEMS
-        with yt_dlp.YoutubeDL(opts) as ydl:
-            info = ydl.extract_info(clean_url, download=False)
+        info, _ = _extract_info_with_fallback(clean_url, opts, download=False)
         entries = []
         for entry in (info.get("entries") or [])[:MAX_PLAYLIST_ITEMS]:
             if not entry:
@@ -188,8 +226,7 @@ def fetch_metadata(url: str) -> dict:
         }
 
     opts["noplaylist"] = True
-    with yt_dlp.YoutubeDL(opts) as ydl:
-        info = ydl.extract_info(clean_url, download=False)
+    info, _ = _extract_info_with_fallback(clean_url, opts, download=False)
 
     if info.get("_type") == "playlist" and info.get("entries"):
         info = info["entries"][0]
@@ -508,26 +545,26 @@ class JobManager:
                 }
             )
 
-            with yt_dlp.YoutubeDL(opts) as ydl:
-                info = ydl.extract_info(job.url, download=False)
-                if info.get("_type") == "playlist" and info.get("entries"):
-                    info = info["entries"][0]
+            info, working_opts = _extract_info_with_fallback(job.url, opts, download=False)
+            if info.get("_type") == "playlist" and info.get("entries"):
+                info = info["entries"][0]
 
-                duration = int(info.get("duration") or 0)
-                if duration > MAX_DURATION_SECONDS:
-                    raise ValueError(
-                        f"Video duration ({format_duration(duration)}) exceeds limit "
-                        f"({format_duration(MAX_DURATION_SECONDS)})."
-                    )
-                if not job.title:
-                    job.title = info.get("title") or "YouTube Audio"
-                if not job.artist:
-                    job.artist = info.get("channel") or info.get("uploader") or "Unknown Artist"
-                upload_date = info.get("upload_date") or ""
-                job.year = upload_date[:4] if len(upload_date) >= 4 else ""
-                job.thumbnail = pick_best_thumbnail(info)
-                job.duration = duration
+            duration = int(info.get("duration") or 0)
+            if duration > MAX_DURATION_SECONDS:
+                raise ValueError(
+                    f"Video duration ({format_duration(duration)}) exceeds limit "
+                    f"({format_duration(MAX_DURATION_SECONDS)})."
+                )
+            if not job.title:
+                job.title = info.get("title") or "YouTube Audio"
+            if not job.artist:
+                job.artist = info.get("channel") or info.get("uploader") or "Unknown Artist"
+            upload_date = info.get("upload_date") or ""
+            job.year = upload_date[:4] if len(upload_date) >= 4 else ""
+            job.thumbnail = pick_best_thumbnail(info)
+            job.duration = duration
 
+            with yt_dlp.YoutubeDL(working_opts) as ydl:
                 ydl.download([job.url])
 
             # Locate downloaded file
@@ -633,6 +670,11 @@ class JobManager:
 
 def _friendly_error(raw: str) -> str:
     low = raw.lower()
+    if "failed to extract any player response" in low:
+        return (
+            "YouTube blocked player extraction from this server's datacenter IP (common on free cloud hosts like Render). "
+            "Redeploy with the latest Dockerfile or add a YT_DLP_COOKIES_B64 environment variable on Render."
+        )
     if "sign in to confirm" in low or "not a bot" in low:
         return (
             "YouTube temporarily requested bot verification for this server IP. "

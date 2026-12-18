@@ -1,22 +1,26 @@
 FROM python:3.12-slim
 
-# Install ffmpeg and nodejs (nodejs enables yt-dlp JS signature solving for YouTube)
+# Install ffmpeg, unzip, curl, ca-certificates, and Deno (recommended JS runtime for yt-dlp)
 RUN apt-get update && \
-    apt-get install -y --no-install-recommends ffmpeg nodejs curl ca-certificates && \
+    apt-get install -y --no-install-recommends ffmpeg curl unzip ca-certificates && \
+    curl -fsSL https://deno.land/install.sh | DENO_INSTALL=/usr/local sh && \
     rm -rf /var/lib/apt/lists/*
+
+ENV PATH="/usr/local/bin:${PATH}"
 
 WORKDIR /app
 
-# Install Python dependencies first for better Docker layer caching
+# Install Python dependencies with latest yt-dlp[default] and curl_cffi
 COPY requirements.txt .
 RUN pip install --no-cache-dir --upgrade pip && \
-    pip install --no-cache-dir -r requirements.txt
+    pip install --no-cache-dir -r requirements.txt && \
+    pip install --no-cache-dir -U "yt-dlp[default]"
 
 # Copy application code
 COPY backend/ ./backend/
 COPY static/ ./static/
 
-# Create temp dir and non-root user for Hugging Face Spaces / Render compatibility
+# Create temp dir
 RUN mkdir -p /app/tmp_downloads && chmod 777 /app/tmp_downloads
 
 ENV PORT=8000 \
